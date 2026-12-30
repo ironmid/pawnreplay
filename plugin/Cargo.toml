@@ -1,0 +1,19 @@
+[package]
+name = "pawnreplay-plugin"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "open.mp component that records and deterministically replays Pawn callbacks"
+
+[lib]
+name = "pawnreplay"
+crate-type = ["cdylib"]
+
+[dependencies]
+pawnreplay-core = { path = "../core" }
+samp = { package = "rust-samp", version = "3.7.0" }
+samp_sdk = { package = "rust-samp-sdk", version = "3.7.1" }
+retour = "=0.4.0-alpha.4"
+
+[package.metadata.samp]
+uid = "0x79ea2130c2e70c87"

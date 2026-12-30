@@ -1,0 +1,9 @@
+[package]
+name = "pawnreplay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Record and deterministically replay open.mp server callbacks"
+
+[dependencies]
+pawnreplay-core = { path = "../core" }
