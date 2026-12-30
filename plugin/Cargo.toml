@@ -1,9 +1,10 @@
 [package]
 name = "pawnreplay-plugin"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "open.mp component that records and deterministically replays Pawn callbacks"
+repository = "https://github.com/ironbabatekkral/pawnreplay"
+description = "open.mp component that records and replays Pawn callbacks"
 
 [lib]
 name = "pawnreplay"
@@ -11,9 +12,15 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pawnreplay-core = { path = "../core" }
+# 0.3 does not compile for 32-bit targets with current Rust.
+retour = "=0.4.0-alpha.4"
 samp = { package = "rust-samp", version = "3.7.0" }
 samp_sdk = { package = "rust-samp-sdk", version = "3.7.1" }
-retour = "=0.4.0-alpha.4"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
 
 [package.metadata.samp]
-uid = "0x79ea2130c2e70c87"
+uid = "0x60911030b4ba14f6"

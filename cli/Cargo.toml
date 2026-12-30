@@ -3,7 +3,13 @@ name = "pawnreplay"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Record and deterministically replay open.mp server callbacks"
+repository.workspace = true
+description = "Record what an open.mp server did before a crash and run it again"
 
 [dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
 pawnreplay-core = { path = "../core" }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[dev-dependencies]
+serde_json = "1.0.154"

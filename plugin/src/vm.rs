@@ -1,195 +1,177 @@
-//! Direct AMX access: reading call arguments, public and native names, and native table
-//! patching. These follow the layouts in `amx/amx.h` from open.mp's compiler.
+//! Direct access to a script's memory, following the layouts in Pawn's `amx.h`.
+//!
+//! Every function needs a pointer to an AMX the server has initialised and not yet freed.
 
-use std::ffi::{CStr, c_char};
-use std::ptr::{addr_of, addr_of_mut, read_unaligned, write_unaligned};
+use std::ffi::CStr;
+use std::slice;
 
+use samp_sdk::raw::functions::AmxNative;
 use samp_sdk::raw::types::{AMX, AMX_HEADER};
 
-/// Pointers into the VM must all be valid; callers only pass live ones from the server.
-pub unsafe fn header(amx: *mut AMX) -> AMX_HEADER {
+pub type ExecFn = extern "C" fn(*mut AMX, *mut i32, i32) -> i32;
+
+pub const MAIN: i32 = -1;
+pub const CONTINUE: i32 = -2;
+
+unsafe fn header(amx: *mut AMX) -> AMX_HEADER {
+    unsafe { (*amx).base.cast::<AMX_HEADER>().read_unaligned() }
+}
+
+/// Address 0 of the script: globals first, then the heap growing up and the stack growing down.
+unsafe fn data(amx: *mut AMX) -> *mut u8 {
     unsafe {
-        let base = read_unaligned(addr_of!((*amx).base));
-        read_unaligned(cast_header(base))
-    }
-}
-
-unsafe fn cast_header(base: *mut u8) -> *const AMX_HEADER {
-    base.cast()
-}
-
-unsafe fn base(amx: *mut AMX) -> *mut u8 {
-    unsafe { read_unaligned(addr_of!((*amx).base)) }
-}
-
-/// Start of the script's data/stack/heap memory.
-pub unsafe fn data(amx: *mut AMX) -> *mut u8 {
-    unsafe {
-        let data = read_unaligned(addr_of!((*amx).data));
-        if data.is_null() {
-            let hdr = header(amx);
-            base(amx).add(hdr.dat as usize)
+        if (*amx).data.is_null() {
+            (*amx).base.add(header(amx).dat as usize)
         } else {
-            data
+            (*amx).data
         }
     }
 }
 
-pub unsafe fn stp(amx: *mut AMX) -> usize {
-    unsafe { read_unaligned(addr_of!((*amx).stp)) as usize }
-}
-
-/// Arguments pushed just before `amx_Exec`: `paramcount` cells starting at `stk`.
-/// The stack grows down, and the first argument sits at the lowest address.
-pub unsafe fn args(amx: *mut AMX) -> Vec<i32> {
+unsafe fn read_cells(amx: *mut AMX, from: i32, to: i32) -> Vec<i32> {
     unsafe {
-        let paramcount = read_unaligned(addr_of!((*amx).paramcount));
-        let stk = read_unaligned(addr_of!((*amx).stk));
-        let count = usize::try_from(paramcount).unwrap_or(0).min(64);
-        if count == 0 {
-            return Vec::new();
-        }
-        let total = stp(amx);
-        let start = usize::try_from(stk).unwrap_or(usize::MAX);
-        let end = match start.checked_add(count * 4) {
-            Some(end) if end <= total => end,
-            _ => return Vec::new(),
-        };
         let data = data(amx);
-        (start..end)
+        (from..to)
             .step_by(4)
-            .map(|offset| read_unaligned(data.add(offset).cast::<i32>()))
+            .map(|at| data.add(at as usize).cast::<i32>().read_unaligned())
             .collect()
     }
 }
 
-/// Tells the VM the pushed arguments are gone (used when a live callback is skipped).
-pub unsafe fn consume_args(amx: *mut AMX) {
+unsafe fn write_cells(amx: *mut AMX, at: i32, cells: &[i32]) {
     unsafe {
-        let paramcount = read_unaligned(addr_of!((*amx).paramcount));
-        if paramcount <= 0 {
-            return;
+        let start = data(amx).add(at as usize).cast::<i32>();
+        for (i, cell) in cells.iter().enumerate() {
+            start.add(i).write_unaligned(*cell);
         }
-        let stk = read_unaligned(addr_of!((*amx).stk));
-        write_unaligned(addr_of_mut!((*amx).stk), stk + paramcount * 4);
-        write_unaligned(addr_of_mut!((*amx).paramcount), 0);
     }
 }
 
-/// Reads an unpacked Pawn string stored at the AMX address `addr`.
-pub unsafe fn string(amx: *mut AMX, addr: i32, limit: usize) -> Option<String> {
+pub unsafe fn heap_start(amx: *mut AMX) -> i32 {
+    unsafe { (*amx).hlw }
+}
+
+/// Everything on the heap. When the server makes a call, that is the arrays it passes.
+pub unsafe fn heap(amx: *mut AMX) -> Vec<i32> {
+    unsafe { read_cells(amx, (*amx).hlw, (*amx).hea) }
+}
+
+/// The arguments pushed for the call that is about to run.
+pub unsafe fn args(amx: *mut AMX) -> Vec<i32> {
     unsafe {
-        let start = usize::try_from(addr).ok()?;
-        let total = stp(amx);
-        if start >= total {
+        let stk = (*amx).stk;
+        read_cells(amx, stk, stk + (*amx).paramcount * 4)
+    }
+}
+
+/// Takes the pushed arguments back off the stack, as `amx_Exec` would.
+pub unsafe fn drop_args(amx: *mut AMX) {
+    unsafe {
+        (*amx).stk += (*amx).paramcount * 4;
+        (*amx).paramcount = 0;
+    }
+}
+
+/// Runs a public function with exactly this heap and these arguments.
+/// `None` if they do not fit into the script's memory.
+pub unsafe fn call(
+    exec: impl FnOnce(*mut AMX, *mut i32, i32) -> i32,
+    amx: *mut AMX,
+    index: i32,
+    args: &[i32],
+    heap: &[i32],
+) -> Option<(i32, i32)> {
+    let mut result = 0;
+    unsafe {
+        if index == CONTINUE {
+            return Some((exec(amx, &mut result, index), result));
+        }
+        let (hea, stk) = ((*amx).hea, (*amx).stk);
+        let new_hea = (*amx).hlw + heap.len() as i32 * 4;
+        let new_stk = stk - args.len() as i32 * 4;
+        if new_hea >= new_stk {
             return None;
         }
-        let data = data(amx);
-        let mut text = String::new();
-        let mut offset = start;
-        for _ in 0..limit {
-            if offset + 4 > total {
-                return None;
-            }
-            let cell = read_unaligned(data.add(offset).cast::<i32>());
-            if cell == 0 {
-                return Some(text);
-            }
-            let ch = u32::try_from(cell)
-                .ok()
-                .and_then(char::from_u32)
-                .or_else(|| {
-                    // Some code pages pack a byte per cell; showing the low byte is
-                    // better than losing the whole argument.
-                    u8::try_from(cell).ok().map(char::from)
-                })?;
-            text.push(ch);
-            offset += 4;
+        write_cells(amx, (*amx).hlw, heap);
+        write_cells(amx, new_stk, args);
+        (*amx).hea = new_hea;
+        (*amx).stk = new_stk;
+        (*amx).paramcount = args.len() as i32;
+        let error = exec(amx, &mut result, index);
+        // A sleeping script keeps its stack and heap until it is continued.
+        if error != pawnreplay_core::AMX_ERR_SLEEP {
+            (*amx).hea = hea;
+            (*amx).stk = stk;
         }
-        None
+        Some((error, result))
     }
 }
 
-/// Whether a cell looks like a pointer to a non-empty printable AMX string.
-pub unsafe fn looks_like_string(amx: *mut AMX, cell: i32) -> bool {
-    if cell <= 0 || cell % 4 != 0 {
-        return false;
+/// Address and name of every entry in a function table that spans `from..to` in the header.
+unsafe fn table(amx: *mut AMX, from: i32, to: i32) -> Vec<(*mut u32, String)> {
+    unsafe {
+        let base = (*amx).base;
+        let size = header(amx).defsize as usize;
+        (from as usize..to as usize)
+            .step_by(size)
+            .map(|at| {
+                let entry = base.add(at);
+                // Eight bytes: address and name offset. Older files keep the name inline.
+                let name = if size == 8 {
+                    base.add(entry.add(4).cast::<u32>().read_unaligned() as usize)
+                } else {
+                    entry.add(4)
+                };
+                let name = CStr::from_ptr(name.cast()).to_string_lossy().into_owned();
+                (entry.cast(), name)
+            })
+            .collect()
     }
-    let Some(text) = (unsafe { string(amx, cell, 128) }) else {
-        return false;
+}
+
+pub unsafe fn publics(amx: *mut AMX) -> Vec<String> {
+    unsafe {
+        let header = header(amx);
+        let entries = table(amx, header.publics, header.natives);
+        entries.into_iter().map(|(_, name)| name).collect()
+    }
+}
+
+/// Points native `name` at `hook`. Returns the original, or `None` if the script does not use
+/// the native or the server does not have it.
+pub unsafe fn hook_native(amx: *mut AMX, name: &str, hook: AmxNative) -> Option<AmxNative> {
+    unsafe {
+        let header = header(amx);
+        let entries = table(amx, header.natives, header.libraries);
+        let (entry, _) = entries.into_iter().find(|(_, n)| n == name)?;
+        let original = entry.read_unaligned();
+        if original == 0 {
+            return None;
+        }
+        entry.write_unaligned(hook as usize as u32);
+        Some(std::mem::transmute::<usize, AmxNative>(original as usize))
+    }
+}
+
+/// Identifies the compiled script: section sizes, public names and initial data. Only valid
+/// before the script first runs. The code is left out because the VM rewrites it on loading.
+pub unsafe fn fingerprint(amx: *mut AMX) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut add = |bytes: &[u8]| {
+        for byte in bytes {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+        }
     };
-    !text.is_empty() && text.chars().all(|c| !c.is_control())
-}
-
-/// Name of a public function by index, straight from the script's public table.
-pub unsafe fn public_name(amx: *mut AMX, index: i32) -> Option<String> {
-    let index = usize::try_from(index).ok()?;
     unsafe {
-        let hdr = header(amx);
-        let defsize = usize::try_from(hdr.defsize).ok()?;
-        let count = (hdr.natives as usize - hdr.publics as usize) / defsize;
-        if index >= count {
-            return None;
+        let h = header(amx);
+        for value in [h.size, h.cod, h.dat, h.hea, h.stp, h.cip] {
+            add(&value.to_le_bytes());
         }
-        entry_name(
-            base(amx),
-            &hdr,
-            hdr.publics as usize + index * defsize,
-            defsize,
-        )
-    }
-}
-
-/// Native table entries: name and current function pointer.
-pub unsafe fn native_entry(amx: *mut AMX, wanted: &str) -> Option<(usize, i32)> {
-    unsafe {
-        let hdr = header(amx);
-        let defsize = usize::try_from(hdr.defsize).ok()?;
-        let count = (hdr.libraries as usize - hdr.natives as usize) / defsize;
-        let base = base(amx);
-        for i in 0..count {
-            let at = hdr.natives as usize + i * defsize;
-            let Some(name) = entry_name(base, &hdr, at, defsize) else {
-                continue;
-            };
-            if name == wanted {
-                let address = read_unaligned(base.add(at).cast::<u32>()) as i32;
-                return Some((at, address));
-            }
+        for name in publics(amx) {
+            add(name.as_bytes());
+            add(&[0]);
         }
-        None
+        add(slice::from_raw_parts(data(amx), (h.hea - h.dat) as usize));
     }
-}
-
-unsafe fn entry_name(
-    base: *mut u8,
-    _hdr: &AMX_HEADER,
-    at: usize,
-    defsize: usize,
-) -> Option<String> {
-    unsafe {
-        let nameofs = if defsize == 8 {
-            read_unaligned(base.add(at + 4).cast::<u32>()) as usize
-        } else {
-            return {
-                let ptr = base.add(at + 4).cast::<c_char>();
-                Some(CStr::from_ptr(ptr).to_string_lossy().into_owned())
-            };
-        };
-        if nameofs == 0 {
-            return None;
-        }
-        let ptr = base.add(nameofs).cast::<c_char>();
-        Some(CStr::from_ptr(ptr).to_string_lossy().into_owned())
-    }
-}
-
-/// Points the script's native table entry at our function; returns the original pointer.
-pub unsafe fn patch_native(amx: *mut AMX, name: &str, replacement: i32) -> Option<i32> {
-    unsafe {
-        let (at, original) = native_entry(amx, name)?;
-        let base = base(amx);
-        write_unaligned(base.add(at).cast::<u32>(), replacement as u32);
-        Some(original)
-    }
+    format!("{hash:016x}")
 }

@@ -3,7 +3,8 @@ name = "pawnreplay-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Trace format and callback signatures for PawnReplay"
+repository.workspace = true
+description = "Trace format shared by the PawnReplay component and command line tool"
 
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }

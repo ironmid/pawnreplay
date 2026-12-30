@@ -1,123 +1,100 @@
 # PawnReplay
 
-Record what an open.mp server did leading up to a crash, then run that sequence again on a fresh
-server. A callback that only breaks with the right random numbers, timer order or arguments is no
-longer something you have to catch live.
+**Your open.mp server crashed. What happened, and does your fix help?** PawnReplay records every
+call the server makes into your scripts, then makes the same calls again on a fresh server.
 
+```console
+> pawnreplay record --server C:\server\omp-server.exe --trace crash.jsonl
+...
+pawnreplay: 48213 callbacks recorded; the server stopped inside OnTurfTick (exit code 0xc0000005)
+
+> pawnreplay replay --server C:\server\omp-server.exe --trace crash.jsonl
+...
+pawnreplay: reproduced: the server crashed (exit code 0xc0000005) in OnTurfTick (callback #48212), as recorded
 ```
-pawnreplay record --server .\omp-server.exe --trace crash.jsonl   # play until the bug happens
-pawnreplay replay --server .\omp-server.exe --trace crash.jsonl   # exit 0 = the same error again
-```
 
-## How it works
-
-`pawnreplay.dll` is an open.mp component. It hooks the script VM's `amx_Exec` and the script's
-native table:
-
-- **Record** writes every callback to a JSON Lines trace: its name, typed arguments and how it
-  ended (return value or AMX error). Calls to `random` and `GetTickCount` inside a callback are
-  written with the arguments and the value the script saw.
-- **Replay** holds the server's first callback, then feeds the recorded callbacks to the live
-  script through the real VM, pushing the recorded arguments and returning the recorded
-  `random`/`GetTickCount` values. A division by zero, invalid memory access, assertion or any
-  other AMX error that happened during recording is triggered again the same way.
-
-Exit codes of `replay`:
-
-| code | meaning |
-|------|---------|
-| 0 | the recorded sequence ran and ended exactly as recorded (including the recorded error) |
-| 1 | the replay diverged or the recorded error did not happen |
-| 2 | setup error (trace missing/unreadable, server did not start) |
+> [!IMPORTANT]
+> **Players and databases are not simulated.** During a replay nobody is connected, so
+> `GetPlayerName` and similar natives behave as they do for an empty slot, and MySQL queries go to
+> the real database. PawnReplay works for bugs in your own logic: timers, game state, random
+> choices, parsing. A bug that depends on player data will usually show up as a divergence.
 
 ## Install
 
-Download `pawnreplay.exe` and `pawnreplay.dll` from the latest release. Put `pawnreplay.dll` in
-the server's `components` folder; open.mp loads every component there at startup. Keep
-`pawnreplay.exe` anywhere and run the commands from the folder containing `config.json` (or point
-`--server` at `omp-server.exe` while your shell is in that folder).
+You need a Windows open.mp server. Download both files from the
+[latest release](https://github.com/ironbabatekkral/pawnreplay/releases/latest):
 
-Building from source:
+- `pawnreplay.dll` goes into the server's `components` folder. It does nothing unless
+  `pawnreplay.exe` starts the server.
+- `pawnreplay.exe` can be anywhere.
 
-```sh
-cargo build -p pawnreplay --release
-cargo build --manifest-path plugin/Cargo.toml --release --target i686-pc-windows-msvc
+They are not code-signed, so SmartScreen may warn on first start.
+
+## Use
+
+```powershell
+pawnreplay record --server C:\server\omp-server.exe --trace crash.jsonl
+pawnreplay replay --server C:\server\omp-server.exe --trace crash.jsonl
+pawnreplay inspect crash.jsonl
 ```
 
-The component is 32-bit because the server is 32-bit. Both binaries link the C runtime
-statically and need no Visual C++ redistributable.
+Stop a recording with Ctrl+C, or let the server crash. An existing trace is never overwritten.
+Compile with `-d3` to get line numbers in the server's own error messages.
 
-## Recording
+`inspect` lists the callbacks, every script error and the last calls before the end.
 
-```sh
-pawnreplay record --server .\omp-server.exe --trace crash.jsonl
-```
+| Exit code of `replay` | Meaning |
+|---|---|
+| 0 | Every callback went as recorded, including script errors, a crash or a hang. |
+| 1 | Something went differently. The message says where and what. |
+| 2 | The replay could not run: component missing, broken trace, different `.amx`. |
+| 130 | Stopped with Ctrl+C. |
 
-This starts your server normally with `PAWNREPLAY_MODE=record` and `PAWNREPLAY_TRACE=<file>`,
-writes the trace as callbacks run, and stops recording when the process stops. Arguments after
-`--` are passed to the server:
+"As recorded" covers the return value, the AMX error, and the order, arguments and number of
+`random` and `GetTickCount` calls. The replay continues after ordinary script errors, as the server
+does.
 
-```sh
-pawnreplay record --server .\omp-server.exe --trace crash.jsonl -- --config server/config.json
-```
+To test a fix you need the old `.amx`: a changed script is refused, because recorded memory
+addresses would no longer fit it.
 
-`GetTickCount` returns whatever the host clock says during recording. Replaying gives the script
-the recorded values, so loops that wait on the clock still terminate.
-
-## Replaying
-
-```sh
-pawnreplay replay --server .\omp-server.exe --trace crash.jsonl
-```
-
-The script must load with the same callbacks and must be in the same state the trace was recorded
-against. The first callback the server tries to make is swallowed; the recorded sequence starts
-on the next 5 ms tick. When the trace ends, the process exits with the result. The example above
-ends with:
-
-```
-[pawnreplay] reproduced OnCrashTick (event #2): AMX error 11 (Divide by zero)
-```
-
-If the script changed or behaves differently, the replay reports where it first went off:
-
-```
-[pawnreplay] diverged in OnGameModeInit: random called with [999], recorded random([1000])
-```
-
-## Trace format
-
-One JSON object per line, UTF-8. The first line is the version, then one `event` followed by its
-`native` lines and one `end`:
-
-```json
-{"v":1}
-{"t":"event","n":"OnTickTest","a":[{"t":"s","v":"hello world"},{"t":"i","v":7},{"t":"i","v":1067450368}]}
-{"t":"native","n":"random","a":[1000],"r":350}
-{"t":"end","e":0,"r":100}
-```
-
-`e` is the AMX error code (`0` = none, `11` = divide by zero, ...). Arguments are `i` (cell),
-`f` (float) or `s` (string). `pawnreplay inspect <trace>` prints a summary.
+> [!WARNING]
+> **Traces contain what players typed**: chat, commands and dialog input, including login
+> passwords. Only the password of RCON login attempts is masked. Treat a trace like a database
+> dump and do not attach it to a public issue.
 
 ## Limits
 
-- **Only `random` and `GetTickCount` are replayed.** Every other native runs against the real
-  server: same files, database and network during recording and replay.
-- **Same script required.** Record and replay must use the same `.amx`; a changed callback or
-  argument list shows up as a divergence.
-- **Standard callback signatures are known** (`OnPlayerCommandText`, `OnDialogResponse`, ...) so
-  their strings and floats round-trip as `s`/`f`. For custom callbacks, cells are recorded as
-  integers, and a cell that points to readable ASCII in the script's memory is treated as a string,
-  which covers most string arguments. Floats in custom callbacks are kept as their raw cell bits
-  and replay correctly, but they appear as `i` in the trace.
-- **Before the first tick.** Callbacks that run inside the swallowed first call and before the
-  next tick (typically `main`) still run once for real; only their recorded form is replayed.
-- **open.mp only.** The component is built against the open.mp component ABI; SA-MP 0.3.7 is not
-  supported.
-- **Traces are for the same build and platform.** They are plain JSON so you can edit them, but
-  the replay trusts the recorded callback names and argument layout.
+- Only `random` and `GetTickCount` return recorded values. All other natives run for real: files,
+  databases, HTTP requests and `gettime` see the present. Replay on a test copy of the server.
+- Only calls from the server are recorded. Calls a script makes itself (`CallLocalFunction`) happen
+  again on their own.
+- If a script was reloaded, by `gmx` for example, only its last life is replayed.
+- The whole recording runs in one server tick, so timers and player events of the replaying server
+  never fire.
+- Recording writes every callback to disk at once, to survive a crash. Expect large files on a busy
+  server: `OnPlayerUpdate` alone runs dozens of times per second per player.
+- open.mp on Windows only, no SA-MP server.
+
+## How it works
+
+The component hooks `amx_Exec`, the function the server uses to enter a script. For each call it
+stores the raw arguments and the script's heap, where the server puts strings and arrays. A replay
+puts the same cells at the same addresses, so there is no guessing which argument is a string.
+The trace is JSON Lines; the format is described in [`core/src/trace.rs`](core/src/trace.rs).
+
+## Develop
+
+```powershell
+rustup target add i686-pc-windows-msvc
+cargo test
+cargo build --release
+cargo build --release --manifest-path plugin/Cargo.toml --target i686-pc-windows-msvc
+
+# Records and replays on a real server; needs an unpacked open.mp-win-x86.zip
+$env:PAWNREPLAY_OMP = "C:\path\to\Server"
+cargo test --test e2e -- --ignored
+```
 
 ## License
 
-MIT
+[MIT](LICENSE)

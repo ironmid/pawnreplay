@@ -1,12 +1,14 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = ["cli", "core"]
+# 32-bit only, like the server; building it with the rest would need --target everywhere.
 exclude = ["plugin"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/ironbabatekkral/pawnreplay"
 
 [profile.release]
 lto = "thin"

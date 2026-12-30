@@ -1,402 +1,266 @@
-//! PawnReplay open.mp component.
+//! PawnReplay open.mp component. Does nothing unless `pawnreplay.exe` started the server.
 //!
-//! `PAWNREPLAY_MODE=record` + `PAWNREPLAY_TRACE=<file>` writes every callback the server
-//! runs, with the arguments it received and the results of `random` and `GetTickCount`.
-//! `PAWNREPLAY_MODE=replay` replaces the server's first callback with the whole recorded
-//! sequence, feeding those natives the same results, then exits:
-//!
-//!   0  every recorded step ran and ended exactly as recorded
-//!   1  the replay diverged (a native call or callback outcome differed)
-//!   2  setup error
-//!
-//! Only `random` and `GetTickCount` are replayed; every other native runs for real.
+//! Recording writes down every call the server makes into a script and what `random` and
+//! `GetTickCount` returned meanwhile. Replaying blocks the server's own calls, makes the
+//! recorded ones in a single server tick and ends the process with the verdict.
 
-mod state;
+mod session;
 mod vm;
 
 use std::io::Write;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
+use pawnreplay_core::status::Status;
+use pawnreplay_core::trace::{Call, End};
+use pawnreplay_core::{EXIT_DIVERGED, EXIT_MATCHED, EXIT_SETUP, describe_error, is_script_error};
 use samp::initialize_plugin;
 use samp::plugin::TickContext;
 use samp::prelude::*;
-use samp_sdk::consts::AmxExecIdx;
-use samp_sdk::error::AmxError;
 use samp_sdk::exports::{Exec, Export};
 use samp_sdk::omp::PawnComponent;
 use samp_sdk::raw::functions::AmxNative;
 use samp_sdk::raw::types::AMX;
 
-use pawnreplay_core::sig;
-use pawnreplay_core::trace::Arg;
-use state::Mode;
+use session::{Before, Job, Session};
+use vm::ExecFn;
 
-type ExecFn = extern "C" fn(*mut AMX, *mut i32, i32) -> i32;
+/// Natives whose results differ from run to run.
+const HOOKS: [(&str, AmxNative); 2] = [("random", random), ("GetTickCount", get_tick_count)];
 
-struct Detour(retour::GenericDetour<ExecFn>);
-// SAFETY: open.mp runs scripts on one thread; the detour is only touched there.
-unsafe impl Send for Detour {}
-unsafe impl Sync for Detour {}
-static EXEC: OnceLock<Detour> = OnceLock::new();
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+static EXEC: OnceLock<retour::GenericDetour<ExecFn>> = OnceLock::new();
 
-/// A script whose natives we hooked, with the functions we replaced. A script only
-/// lists the natives it actually calls, so either one may be absent.
-struct Hooked {
-    amx: usize,
-    random: Option<AmxNative>,
-    tick: Option<AmxNative>,
+/// Keep script code out of `f`: a callback re-enters this through the hooks.
+fn with_session<T>(f: impl FnOnce(&mut Session) -> T) -> Option<T> {
+    SESSION.lock().unwrap().as_mut().map(f)
 }
 
-static ORIGINALS: OnceLock<std::sync::Mutex<Vec<Hooked>>> = OnceLock::new();
-
-fn originals() -> &'static std::sync::Mutex<Vec<Hooked>> {
-    ORIGINALS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+fn original_exec(amx: *mut AMX, result: *mut i32, index: i32) -> i32 {
+    let detour = EXEC.get().expect("the hook only runs once installed");
+    detour.call(amx, result, index)
 }
 
-fn install_detour() -> usize {
+fn install_exec_hook() -> Result<(), String> {
     let table = samp::plugin::omp_query::<PawnComponent>()
         .map(|pawn| pawn.amx_functions())
-        .unwrap_or(0);
-    if table == 0 || EXEC.get().is_some() {
-        return table;
+        .ok_or("the server has no Pawn component")?;
+    let exec = Exec::try_from_table(table).ok_or("the server does not export amx_Exec")?;
+    // SAFETY: `exec` is the server's amx_Exec and `on_exec` has the same signature.
+    unsafe {
+        let detour = retour::GenericDetour::<ExecFn>::new(exec, on_exec)
+            .map_err(|e| format!("cannot hook amx_Exec: {e}"))?;
+        EXEC.get_or_init(|| detour)
+            .enable()
+            .map_err(|e| format!("cannot hook amx_Exec: {e}"))
     }
-    let Some(exec) = Exec::try_from_table(table) else {
-        return table;
+}
+
+extern "C" fn on_exec(amx: *mut AMX, result: *mut i32, index: i32) -> i32 {
+    match with_session(|s| s.before_call(amx, index)) {
+        None | Some(Before::Run) => original_exec(amx, result, index),
+        Some(Before::Skip) => {
+            // SAFETY: the server prepared this call; `result` is null or writable.
+            unsafe {
+                vm::drop_args(amx);
+                if let Some(result) = result.as_mut() {
+                    *result = 0;
+                }
+            }
+            0
+        }
+        Some(Before::RunRecorded) => {
+            let error = original_exec(amx, result, index);
+            // SAFETY: as above.
+            let value = unsafe { result.as_ref() }.copied();
+            with_session(|s| s.after_call(error, value));
+            error
+        }
+    }
+}
+
+extern "C" fn random(amx: *mut AMX, params: *mut i32) -> i32 {
+    on_native(0, amx, params)
+}
+
+extern "C" fn get_tick_count(amx: *mut AMX, params: *mut i32) -> i32 {
+    on_native(1, amx, params)
+}
+
+fn on_native(hook: usize, amx: *mut AMX, params: *mut i32) -> i32 {
+    let name = HOOKS[hook].0;
+    // SAFETY: the VM passes the argument size in bytes, followed by the arguments.
+    let args = unsafe {
+        let count = params.read_unaligned() / 4;
+        (1..=count as usize)
+            .map(|i| params.add(i).read_unaligned())
+            .collect::<Vec<_>>()
     };
-    let Ok(detour) = (unsafe { retour::GenericDetour::new(exec, exec_hook as ExecFn) }) else {
-        return table;
-    };
-    let cell = EXEC.get_or_init(|| Detour(detour));
-    if let Err(error) = unsafe { cell.0.enable() } {
-        eprintln!("[pawnreplay] cannot hook amx_Exec: {error}");
+    if let Some(recorded) = with_session(|s| s.recorded_native(name, &args)).flatten() {
+        return recorded;
     }
-    table
+    let original = with_session(|s| s.original_native(amx, hook)).expect("hooks need a session");
+    let result = original(amx, params);
+    with_session(|s| s.native_called(name, args, result));
+    result
 }
 
-fn error_code(error: &AmxError) -> i32 {
-    use AmxError::*;
-    match error {
-        Exit => 1,
-        Assert => 2,
-        StackError => 3,
-        Bounds => 4,
-        MemoryAccess => 5,
-        InvalidInstruction => 6,
-        StackLow => 7,
-        HeapLow => 8,
-        Callback => 9,
-        Native => 10,
-        Divide => 11,
-        Sleep => 12,
-        InvalidState => 13,
-        Memory => 16,
-        Format => 17,
-        Version => 18,
-        NotFound => 19,
-        Index => 20,
-        Debug => 21,
-        Init => 22,
-        UserData => 23,
-        InitJit => 24,
-        Params => 25,
-        Domain => 26,
-        General => 27,
-        Overlay => 28,
-        Unknown => 0,
-    }
+type Verdict = (u8, String);
+
+fn diverged(call: &Call, number: usize, what: impl std::fmt::Display) -> Verdict {
+    let message = format!("diverged in {} (callback #{number}): {what}", call.name);
+    (EXIT_DIVERGED, message)
 }
 
-/// Turns the pushed cells into typed values for the trace.
-fn read_args(amx: *mut AMX, name: &str, cells: &[i32]) -> Vec<Arg> {
-    let kinds = sig::kinds(name);
-    cells
-        .iter()
-        .enumerate()
-        .map(|(i, &cell)| match kinds.and_then(|k| k.get(i)) {
-            Some(sig::Kind::S) => match unsafe { vm::string(amx, cell, 4096) } {
-                Some(text) => Arg::S { v: text },
-                None => Arg::I { v: cell },
-            },
-            Some(sig::Kind::F) => Arg::F {
-                v: f32::from_bits(cell as u32),
-            },
-            Some(sig::Kind::I) => Arg::I { v: cell },
-            None if unsafe { vm::looks_like_string(amx, cell) } => Arg::S {
-                v: unsafe { vm::string(amx, cell, 4096) }.unwrap_or_default(),
-            },
-            None => Arg::I { v: cell },
-        })
-        .collect()
-}
-
-extern "C" fn exec_hook(amx: *mut AMX, retval: *mut i32, index: i32) -> i32 {
-    if state::mode() != Mode::Off {
-        ensure_hooked(amx);
+fn replay() -> Verdict {
+    let trace = with_session(|s| match &mut s.job {
+        Job::Replay(replayer) => std::mem::take(&mut replayer.trace),
+        Job::Record(_) => unreachable!("only called when replaying"),
+    })
+    .expect("only called when replaying");
+    if trace.calls.is_empty() {
+        return (EXIT_SETUP, "the trace has no callbacks".into());
     }
-    match state::mode() {
-        Mode::Replay => {
-            if state::take_first_callback() {
-                // Hold the server still: consume the call and return a neutral value. The
-                // recorded sequence runs from the next tick, outside any amx_Exec frame.
-                unsafe { vm::consume_args(amx) };
-                if !retval.is_null() {
-                    unsafe { *retval = 0 };
-                }
-                return 0;
-            }
-            EXEC.get().unwrap().0.call(amx, retval, index)
-        }
-        Mode::Record => {
-            let top = state::enter_exec();
-            if !top {
-                let result = EXEC.get().unwrap().0.call(amx, retval, index);
-                state::leave_exec();
-                return result;
-            }
-            let cells = unsafe { vm::args(amx) };
-            let name = if index == -1 {
-                "main".to_owned()
-            } else if index == -2 {
-                "cont".to_owned()
-            } else {
-                unsafe { vm::public_name(amx, index) }.unwrap_or_default()
-            };
-            let args = read_args(amx, &name, &cells);
-            state::record_event(amx, index, &args);
-            let result = EXEC.get().unwrap().0.call(amx, retval, index);
-            let out = if retval.is_null() {
-                0
-            } else {
-                unsafe { *retval }
-            };
-            state::record_end(result, out);
-            state::leave_exec();
-            result
-        }
-        Mode::Off => EXEC.get().unwrap().0.call(amx, retval, index),
-    }
-}
-
-/// Repeats the recorded callbacks against the live script.
-fn replay(amx: *mut AMX) {
-    state::mark_done();
-    let wrapped = Amx::new(amx, state::fn_table());
-    let groups = state::groups();
-    for (i, group) in groups.iter().enumerate() {
-        let index = match group.name.as_str() {
-            "main" => AmxExecIdx::Main,
-            "cont" => AmxExecIdx::Continue,
-            name => match wrapped.find_public(name) {
-                Ok(index) => index,
-                Err(_) => finish(
-                    1,
-                    &format!("recorded callback {name} does not exist in this script"),
-                ),
-            },
-        };
-        state::begin_group(i);
-        let result = exec_with_args(&wrapped, index, &group.args);
-        let (divergence, unconsumed) = state::end_group();
-        match result {
-            Err(error) => {
-                let code = error_code(&error);
-                let more = i + 1 < groups.len();
-                match group.end_error {
-                    Some(expected) if expected == code => {
-                        // "Invalid index" on main is the server probing a script without one;
-                        // it carries on, so the replay does too.
-                        if code == 20 && more {
-                            continue;
-                        }
-                        finish(
-                            0,
-                            &format!(
-                                "reproduced {} (event #{i}): AMX error {code} ({error})",
-                                group.name
-                            ),
-                        );
-                    }
-                    Some(expected) => finish(
-                        1,
-                        &format!(
-                            "different outcome in {} (event #{i}): AMX error {code} ({error}), recorded was {expected}",
-                            group.name
-                        ),
-                    ),
-                    None => finish(
-                        0,
-                        &format!(
-                            "reproduced {} (event #{i}): AMX error {code} ({error})",
-                            group.name
-                        ),
-                    ),
-                }
-            }
-            Ok(value) => {
-                if let Some(expected) = group.end_error {
-                    if expected == 20 && group.name == "main" {
-                        continue;
-                    }
-                    if expected != 0 {
-                        finish(
-                            1,
-                            &format!(
-                                "not reproduced: {} recorded AMX error {expected} but returned {value}",
-                                group.name
-                            ),
-                        );
-                    }
-                }
-                if let Some(d) = divergence {
-                    finish(1, &format!("diverged in {}: {d}", group.name));
-                }
-                if let Some(u) = unconsumed {
-                    finish(1, &format!("diverged in {}: {u}", group.name));
-                }
-            }
-        }
-    }
-    // An error that was not hit above now means the trace received it without this
-    // build seeing it: report it rather than calling the replay clean.
-    let missed = groups.iter().find(|g| {
-        g.end_error.is_some_and(|e| e != 0) && !(g.end_error == Some(20) && g.name == "main")
-    });
-    if let Some(group) = missed {
-        finish(
-            1,
-            &format!("recorded error in {} never happened", group.name),
+    if trace.calls.iter().any(|c| c.name.starts_with("OnPlayer")) {
+        println!(
+            "[pawnreplay] note: the trace has player callbacks, but no players are connected here"
         );
     }
-    finish(
-        0,
-        &format!("matched: replayed {} callbacks, no error", groups.len()),
-    );
-}
 
-fn exec_with_args(amx: &Amx, index: AmxExecIdx, args: &[Arg]) -> samp_sdk::error::AmxResult<i32> {
-    let allocator = amx.allocator();
-    for arg in args.iter().rev() {
-        match arg {
-            Arg::I { v } => amx.push(*v)?,
-            Arg::F { v } => amx.push(v.to_bits() as i32)?,
-            Arg::S { v } => {
-                let text = allocator.allot_string(v)?;
-                amx.push(text)?;
-            }
+    let mut errors = 0;
+    for (number, call) in trace.calls.iter().enumerate() {
+        let wanted = &trace.scripts[call.script];
+        let found = with_session(|s| {
+            s.report_running(number, &call.name, call.end.is_none());
+            let script = s
+                .scripts
+                .iter_mut()
+                .filter(|script| script.fingerprint == wanted.fingerprint)
+                .nth(wanted.nth)?;
+            script.hook_natives();
+            Some((script.amx(), script.index_of(&call.name)))
+        });
+        let Some((amx, index)) = found.flatten() else {
+            let message = format!(
+                "{} (callback #{number}) belongs to a script this server has not loaded; \
+                 replay needs the same .amx files",
+                call.name
+            );
+            return (EXIT_SETUP, message);
+        };
+        let Some(index) = index else {
+            return diverged(call, number, "the script has no such public function");
+        };
+
+        expect_natives(Some(call));
+        // SAFETY: the script is loaded, and the memory layout is the recorded one because the
+        // fingerprint matches.
+        let outcome = unsafe { vm::call(original_exec, amx, index, &call.args, &call.heap) };
+        let divergence = expect_natives(None);
+
+        let Some((error, result)) = outcome else {
+            return diverged(call, number, "its arguments do not fit on the stack");
+        };
+        if let Some(what) = divergence {
+            return diverged(call, number, what);
+        }
+        let Some(end) = call.end else {
+            return diverged(
+                call,
+                number,
+                "it returned, but the recording stops inside it",
+            );
+        };
+        if let Some(what) = compare(end, error, result) {
+            return diverged(call, number, what);
+        }
+        if is_script_error(error) {
+            errors += 1;
+            println!(
+                "[pawnreplay] reproduced in {} (callback #{number}): {}",
+                call.name,
+                describe_error(error)
+            );
         }
     }
-    amx.exec(index)
+    let message = format!(
+        "all {} callbacks matched, {errors} script errors reproduced",
+        trace.calls.len()
+    );
+    (EXIT_MATCHED, message)
 }
 
-fn finish(code: i32, message: &str) -> ! {
+fn compare(recorded: End, error: i32, result: i32) -> Option<String> {
+    if recorded.error != error {
+        return Some(format!(
+            "{}, recorded was {}",
+            describe_error(error),
+            describe_error(recorded.error)
+        ));
+    }
+    let expected = recorded.result?;
+    (expected != result).then(|| format!("returned {result}, recorded was {expected}"))
+}
+
+/// Starts feeding the natives of `call`, or ends it and says how the script left the recording.
+fn expect_natives(call: Option<&Call>) -> Option<String> {
+    with_session(|s| {
+        let Job::Replay(replayer) = &mut s.job else {
+            return None;
+        };
+        let next = call.map(|c| c.natives.clone().into_iter());
+        let left = std::mem::replace(&mut replayer.expected, next);
+        replayer.divergence.take().or_else(|| {
+            let missing = left?.next()?;
+            Some(format!("never called {}, which was recorded", missing.name))
+        })
+    })
+    .flatten()
+}
+
+fn finish((code, message): Verdict) -> ! {
     println!("[pawnreplay] {message}");
     let _ = std::io::stdout().flush();
-    std::process::exit(code)
-}
-
-fn params_params(params: *mut i32) -> Vec<i32> {
-    unsafe {
-        if params.is_null() {
-            return Vec::new();
-        }
-        let bytes = std::ptr::read_unaligned(params);
-        if bytes <= 0 {
-            return Vec::new();
-        }
-        (1..=bytes / 4)
-            .map(|i| std::ptr::read_unaligned(params.add(i as usize)))
-            .collect()
-    }
-}
-
-fn originals_for(amx: *mut AMX) -> Option<(Option<AmxNative>, Option<AmxNative>)> {
-    originals()
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|entry| entry.amx == amx as usize)
-        .map(|entry| (entry.random, entry.tick))
-}
-
-extern "C" fn hook_random(amx: *mut AMX, params: *mut i32) -> i32 {
-    let args = params_params(params);
-    let Some((Some(random), _)) = originals_for(amx) else {
-        return 0;
-    };
-    state::native_call("random", args, || random(amx, params))
-}
-
-extern "C" fn hook_tick(amx: *mut AMX, params: *mut i32) -> i32 {
-    let Some((_, Some(tick))) = originals_for(amx) else {
-        return 0;
-    };
-    state::native_call("GetTickCount", Vec::new(), || tick(amx, params))
-}
-
-/// The script's natives are registered by open.mp after the load event, so the hook
-/// goes in right before the first call. An entry that still holds an index (not an
-/// address) means registration has not happened yet; try again next time.
-fn ensure_hooked(amx: *mut AMX) {
-    let key = amx as usize;
-    let random_hook: AmxNative = hook_random;
-    let tick_hook: AmxNative = hook_tick;
-    let mut list = originals().lock().unwrap();
-    if let Some(entry) = list.iter_mut().find(|entry| entry.amx == key) {
-        if entry.random.is_none() {
-            entry.random = unsafe { patch_one(amx, "random", random_hook as usize as i32) };
-        }
-        if entry.tick.is_none() {
-            entry.tick = unsafe { patch_one(amx, "GetTickCount", tick_hook as usize as i32) };
-        }
-        return;
-    }
-    let random = unsafe { patch_one(amx, "random", random_hook as usize as i32) };
-    let tick = unsafe { patch_one(amx, "GetTickCount", tick_hook as usize as i32) };
-    if random.is_some() || tick.is_some() {
-        list.push(Hooked {
-            amx: key,
-            random,
-            tick,
-        });
-    }
-}
-
-/// Replaces one native table entry if the script uses it and the server has already
-/// filled in its address. Returns the original function.
-unsafe fn patch_one(amx: *mut AMX, name: &str, replacement: i32) -> Option<AmxNative> {
-    let (_, address) = unsafe { vm::native_entry(amx, name) }?;
-    if address < 0x10000 {
-        return None;
-    }
-    unsafe { vm::patch_native(amx, name, replacement) }?;
-    Some(unsafe { std::mem::transmute::<usize, AmxNative>(address as usize) })
+    with_session(|s| s.report(&Status::Done { code, message }));
+    std::process::exit(code.into())
 }
 
 #[derive(Default)]
-struct Replay;
+struct PawnReplay;
 
-impl SampPlugin for Replay {
+impl SampPlugin for PawnReplay {
     fn on_load(&mut self) {
-        samp::plugin::enable_tick();
-        state::init_from_env();
+        let session = Session::from_env();
+        if session
+            .as_ref()
+            .is_some_and(|s| matches!(s.job, Job::Replay(_)))
+        {
+            samp::plugin::enable_tick();
+        }
+        *SESSION.lock().unwrap() = session;
     }
-    fn on_omp_ready(&mut self) {
-        state::set_fn_table(install_detour());
-    }
+
+    /// Also the moment to hook amx_Exec: the server only announces that it is ready after the
+    /// first scripts have run.
     fn on_amx_load(&mut self, amx: &Amx) {
-        state::set_fn_table(install_detour());
-        if let Some(ptr) = amx.amx() {
-            state::set_amx(ptr.as_ptr());
+        if let Some(amx) = amx.amx()
+            && with_session(|s| s.loaded(amx.as_ptr())).is_some()
+            && EXEC.get().is_none()
+            && let Err(message) = install_exec_hook()
+        {
+            finish((EXIT_SETUP, message));
         }
     }
-    fn on_tick(&mut self, _ctx: TickContext) {
-        if state::replay_pending() {
-            let amx = state::amx();
-            if !amx.is_null() {
-                replay(amx);
-            }
+
+    fn on_amx_unload(&mut self, amx: &Amx) {
+        if let Some(amx) = amx.amx() {
+            with_session(|s| s.unloaded(amx.as_ptr()));
         }
+    }
+
+    /// The first tick comes after the server has loaded all its scripts.
+    fn on_tick(&mut self, _: TickContext) {
+        finish(replay());
     }
 }
 
-initialize_plugin!(type: Replay);
+initialize_plugin!(type: PawnReplay);
