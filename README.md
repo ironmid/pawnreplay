@@ -22,7 +22,7 @@ pawnreplay: reproduced: the server crashed (exit code 0xc0000005) in OnTurfTick 
 ## Install
 
 You need a Windows open.mp server. Download both files from the
-[latest release](https://github.com/ironbabatekkral/pawnreplay/releases/latest):
+[latest release](https://github.com/ironmid/pawnreplay/releases/latest):
 
 - `pawnreplay.dll` goes into the server's `components` folder. It does nothing unless
   `pawnreplay.exe` starts the server.

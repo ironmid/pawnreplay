@@ -3,7 +3,7 @@ name = "pawnreplay-plugin"
 version = "0.2.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/ironbabatekkral/pawnreplay"
+repository = "https://github.com/ironmid/pawnreplay"
 description = "open.mp component that records and replays Pawn callbacks"
 
 [lib]
