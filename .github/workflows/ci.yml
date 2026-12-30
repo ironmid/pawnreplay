@@ -3,7 +3,6 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -32,21 +31,3 @@ jobs:
       - run: cargo test --locked --test e2e -- --ignored --test-threads 2
         env:
           PAWNREPLAY_OMP: ${{ github.workspace }}/omp/Server
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
-    runs-on: windows-latest
-    timeout-minutes: 30
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - run: rustup target add i686-pc-windows-msvc
-      - run: cargo build --locked --release -p pawnreplay
-      - run: cargo build --locked --release --manifest-path plugin/Cargo.toml --target i686-pc-windows-msvc
-      - run: gh release create $env:GITHUB_REF_NAME target/release/pawnreplay.exe plugin/target/i686-pc-windows-msvc/release/pawnreplay.dll --verify-tag --title $env:GITHUB_REF_NAME --generate-notes
-        env:
-          GH_TOKEN: ${{ github.token }}
